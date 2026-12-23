@@ -11,6 +11,7 @@ use App\Services\MonitorAdminAccess;
 use App\Services\MonitorServiceStats;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Carbon;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -63,13 +64,31 @@ class StatusController extends Controller
             $stats[$service['key']] = new MonitorServiceStats;
         }
 
-        foreach (MonitorCheck::where('checked_at', '>=', now()->subDays(30))
-            ->orderBy('service_key')->orderBy('checked_at')->cursor() as $check) {
-            if (! isset($stats[$check->service_key])) {
-                continue;
-            }
+        // Checks are stored in UTC. The history chart uses Shanghai calendar days.
+        $history = DB::table('monitor_checks');
+        $dayExpression = match ($history->getConnection()->getDriverName()) {
+            'sqlite' => "DATE(checked_at, '+8 hours')",
+            'pgsql' => "CAST(checked_at + INTERVAL '8 hours' AS date)",
+            'sqlsrv' => 'CAST(DATEADD(hour, 8, checked_at) AS date)',
+            default => 'DATE(DATE_ADD(checked_at, INTERVAL 8 HOUR))',
+        };
+        $daysByService = $history->whereIn('service_key', array_keys($stats))
+            ->where('checked_at', '>=', now()->subDays(30))
+            ->selectRaw("service_key, {$dayExpression} AS check_day, MIN(checked_at) AS first_check, MAX(checked_at) AS last_check")
+            ->selectRaw('COUNT(*) AS total, SUM(CASE WHEN is_maintenance = ? THEN 1 ELSE 0 END) AS maintenance_count', [true])
+            ->selectRaw('SUM(CASE WHEN is_maintenance = ? AND is_up = ? THEN 1 ELSE 0 END) AS up_count', [false, true])
+            ->groupBy('service_key')->groupByRaw($dayExpression)
+            ->orderBy('check_day')->get();
 
-            $stats[$check->service_key]->add($check);
+        foreach ($daysByService as $day) {
+            $stats[$day->service_key]->addDay(
+                $day->check_day,
+                Carbon::parse($day->first_check),
+                Carbon::parse($day->last_check),
+                (int) $day->total,
+                (int) $day->maintenance_count,
+                (int) $day->up_count,
+            );
         }
 
         $openIncidents = MonitorIncident::whereNull('closed_at')->latest('id')->get()
@@ -77,7 +96,9 @@ class StatusController extends Controller
         $items = [];
         foreach ($services as $service) {
             $entry = $stats[$service['key']];
-            $latest = $entry->latest;
+            $latest = $entry->last
+                ? MonitorCheck::where('service_key', $service['key'])->where('checked_at', $entry->last)->latest('id')->first()
+                : null;
             $stale = ! $latest || $latest->checked_at->lt(now()->subMinutes(5));
             $incident = $openIncidents->get($service['key']);
             $inMaintenance = collect($maintenance)->contains(fn (array $window) => $window['status'] === 'active' && in_array($service['id'], $window['service_ids'], true));
@@ -92,7 +113,7 @@ class StatusController extends Controller
             }
 
             $expected = $entry->first && $latest
-                ? intdiv((int) $entry->first->checked_at->diffInSeconds($latest->checked_at), 120) + 1
+                ? intdiv((int) $entry->first->diffInSeconds($latest->checked_at), 120) + 1
                 : 0;
 
             $items[] = array_merge($service, [

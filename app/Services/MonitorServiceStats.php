@@ -2,13 +2,13 @@
 
 namespace App\Services;
 
-use App\Models\MonitorCheck;
+use Illuminate\Support\Carbon;
 
 class MonitorServiceStats
 {
-    public ?MonitorCheck $first = null;
+    public ?Carbon $first = null;
 
-    public ?MonitorCheck $latest = null;
+    public ?Carbon $last = null;
 
     public int $count = 0;
 
@@ -19,27 +19,18 @@ class MonitorServiceStats
     /** @var array<string, array{count: int, up: int, maintenance: int, measured: int}> */
     public array $days = [];
 
-    public function add(MonitorCheck $check): void
+    public function addDay(string $day, Carbon $first, Carbon $last, int $total, int $maintenance, int $up): void
     {
-        if ($this->first === null) {
-            $this->first = $check;
-        }
-
-        $this->latest = $check;
-        $this->total++;
-        if (! $check->is_maintenance) {
-            $this->count++;
-            $this->up += (int) $check->is_up;
-        }
-        $day = $check->checked_at->copy()->timezone('Asia/Shanghai')->toDateString();
-        if (! isset($this->days[$day])) {
-            $this->days[$day] = ['count' => 0, 'up' => 0, 'maintenance' => 0, 'measured' => 0];
-        }
-        $this->days[$day]['count']++;
-        $this->days[$day]['maintenance'] += (int) $check->is_maintenance;
-        if (! $check->is_maintenance) {
-            $this->days[$day]['measured']++;
-            $this->days[$day]['up'] += (int) $check->is_up;
-        }
+        $this->first ??= $first;
+        $this->last = $last;
+        $this->total += $total;
+        $this->count += $total - $maintenance;
+        $this->up += $up;
+        $this->days[$day] = [
+            'count' => $total,
+            'maintenance' => $maintenance,
+            'measured' => $total - $maintenance,
+            'up' => $up,
+        ];
     }
 }
